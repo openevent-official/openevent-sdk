@@ -5,9 +5,9 @@
 > Version: 0.13.0
 > Date: 2026-10-28
 
-This document defines the public behavior of the business protocol
-[`proto/openevent/sdk/proto/openevent.proto`](../proto/openevent/sdk/proto/openevent.proto) and management protocol
-[`proto/openevent/sdk/proto/admin.proto`](../proto/openevent/sdk/proto/admin.proto).
+This document describes the public behavior of each API. For RPC declarations and message fields, see the
+[business protocol](../proto/openevent/sdk/proto/openevent.proto) and the
+[management protocol](../proto/openevent/sdk/proto/admin.proto).
 When generating bindings, pass the SDK's `proto/` directory as the protobuf include root.
 In your own schemas, import `openevent/sdk/proto/openevent.proto` or `openevent/sdk/proto/admin.proto`.
 
@@ -86,10 +86,12 @@ or convert cursors, retry state, or references across histories.
 Object storage returns `RESOURCE_EXHAUSTED` only when object-file writes, syncs, or cleanup
 exhaust space, quota, or inodes.
 
-A fatal storage failure stops new calls and causes a nonzero process exit. The
-triggering RPC makes a best effort to return its original error: `DATA_LOSS` for
-corruption or `UNAVAILABLE` for other fatal storage failures. Ordinary RPCs that
-have begun execution may finish; active subscriptions are ended.
+On a fatal storage failure, the server stops accepting new calls, ends active
+subscriptions, and exits with a nonzero status. The triggering RPC makes a best
+effort to return `DATA_LOSS` for corruption or `UNAVAILABLE` for other fatal
+storage failures. Ordinary RPCs already accepted when the failure occurs may
+complete or return an error. The server implementation decides whether to
+continue processing requests that are still waiting to run.
 
 Handle errors by gRPC status code.
 
@@ -117,6 +119,8 @@ Handle errors by gRPC status code.
 ### 2.4 Message UUIDs
 
 - UUID 0 is reserved for the global initialization message.
+- UUIDs increase in server allocation order. Messages can commit in a different
+  order. Use `seq` to order messages.
 - Every Publish and PublishAutoSeq request must carry one nonzero UUID returned by AllocateUuids.
 - Channel system messages share the UUID allocator with AllocateUuids. The server
   allocates and consumes their UUIDs in the same commit as the corresponding
@@ -172,6 +176,8 @@ the removal event.
 - Every reference must have a nonzero object ID and a nonempty token. Malformed
   references return `INVALID_ARGUMENT`; a missing object, uncommitted object, or
   token mismatch returns `NOT_FOUND`.
+- Once all references pass format validation, errors across references follow
+  the same priority as in [BatchGetObjectMetadata](#44-batchgetobjectmetadata).
 - If any reference is invalid, the complete message is rejected and `max_seq`
   does not advance.
 - Fetch, Subscribe, and administrative ListMessages return complete ObjectKeys.
@@ -234,10 +240,6 @@ Cancellation, timeout, and connection loss are handled as uncertain outcomes.
 
 ### 3.1 GetStatus
 
-```protobuf
-rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
-```
-
 - The request must provide a valid `principal` and `token`; `principal=0`
   returns `INVALID_ARGUMENT`, and authentication failures return
   `UNAUTHENTICATED`.
@@ -249,10 +251,6 @@ publish or Channel system message can consume it first, causing `ABORTED`.
 
 ### 3.2 AllocateUuids
 
-```protobuf
-rpc AllocateUuids(AllocateUuidsRequest) returns (AllocateUuidsResponse);
-```
-
 The request contains only `count`, which must be in `1..1024`. The response contains exactly `count` globally
 monotonically increasing, contiguous UUIDs in increasing order. Allocation is unauthenticated and does not create a
 message. A successful call durably advances the allocation watermark; allocated UUIDs are never reused, including
@@ -261,10 +259,6 @@ Channel system messages advance the same allocation watermark, so UUIDs from con
 
 ### 3.3 GetSeqByUuid
 
-```protobuf
-rpc GetSeqByUuid(GetSeqByUuidRequest) returns (GetSeqByUuidResponse);
-```
-
 The request contains only `uuid`; it carries no `principal` or `token`. This unauthenticated read does not change
 allocation or message state. UUID 0 returns `seq=0` for the global initialization message. For other UUIDs,
 the server returns `NOT_FOUND` unless a committed message has consumed the UUID. This covers both unallocated
@@ -272,10 +266,6 @@ UUIDs and allocated but unused UUIDs. On success, `seq` is the sequence number o
 consumed the UUID.
 
 ### 3.4 Publish
-
-```protobuf
-rpc Publish(PublishRequest) returns (PublishResponse);
-```
 
 The client supplies `seq` for a compare-and-set publish. All of the following conditions must hold.
 
@@ -303,18 +293,10 @@ can then read the message or receive it through a subscription.
 
 ### 3.5 PublishAutoSeq
 
-```protobuf
-rpc PublishAutoSeq(PublishAutoSeqRequest) returns (PublishAutoSeqResponse);
-```
-
 Uses the same validation as Publish, except the server allocates seq. UUID validation, duplicate precedence, and
 recovery rules are defined in sections 2.4 and 2.9. The response contains the committed message seq.
 
 ### 3.6 Fetch
-
-```protobuf
-rpc Fetch(FetchRequest) returns (FetchResponse);
-```
 
 The request follows these rules.
 
@@ -350,11 +332,7 @@ The response follows these rules.
 
 ### 3.7 Subscribe
 
-```protobuf
-rpc Subscribe(SubscribeRequest) returns (stream SubscribeResponse);
-```
-
-Pushes messages visible to the caller in global `seq` order.
+The server streams messages visible to the caller in global `seq` order.
 
 - The `principal + token` pair must be valid.
 - Subscribe is outside the global order of non-streaming reads and writes and has no
@@ -438,7 +416,7 @@ If the caller needs to know when it has processed the messages that existed at
 startup, it can page through Fetch before subscribing.
 
 1. Fetch from `from_seq=0` with `channels=[]` and `only_my_recipient=false`.
-   Record the first page's `last_seq` as the fixed watermark `H`, even if the page is empty.
+   Record the first page's `last_seq` as the fixed watermark `H`.
 2. Starting with the first page, process only messages with `seq<=H`. While
    `next_seq<=H`, fetch the next page from `next_seq`, including after a short or empty
    page. Later pages may report a higher `last_seq`. Keep the original `H` throughout.
@@ -460,10 +438,6 @@ ObjectKey capability.
 
 ### 4.1 WriteObject
 
-```protobuf
-rpc WriteObject(WriteObjectRequest) returns (WriteObjectResponse);
-```
-
 - `name` and `type` are required and each must encode to at most 255 UTF-8 bytes.
 - `description` may be empty and must encode to at most 4096 UTF-8 bytes.
 - `data` must contain `1..4,194,304` bytes. The 4 MiB limit is fixed and is not
@@ -484,17 +458,9 @@ Fatal storage failures follow section 2.1.
 
 ### 4.2 GetObjectMetadata
 
-```protobuf
-rpc GetObjectMetadata(GetObjectMetadataRequest) returns (GetObjectMetadataResponse);
-```
-
 Returns the committed object's `name`, `type`, `description`, and total `nbytes`.
 
 ### 4.3 ReadObject
-
-```protobuf
-rpc ReadObject(ReadObjectRequest) returns (ReadObjectResponse);
-```
 
 `nbytes` must be positive. The requested range follows these rules:
 
@@ -516,10 +482,6 @@ or has the wrong size, and the server exits as
 described in section 2.1.
 
 ### 4.4 BatchGetObjectMetadata
-
-```protobuf
-rpc BatchGetObjectMetadata(BatchGetObjectMetadataRequest) returns (BatchGetObjectMetadataResponse);
-```
 
 Read metadata for multiple committed objects in one request without reading object
 data. Authorization uses only the ObjectKey capabilities in `object_keys`; no
@@ -555,10 +517,6 @@ advance `max_seq`. Repeated additions of existing members follow section 5.4.
 
 ### 5.1 CreateChannel
 
-```protobuf
-rpc CreateChannel(CreateChannelRequest) returns (CreateChannelResponse);
-```
-
 - The request must authenticate with `principal + token`, and `principal` must
   be greater than zero.
 - `name` is required and must be at most 255 UTF-8 bytes; `protocol` may be
@@ -582,10 +540,6 @@ rpc CreateChannel(CreateChannelRequest) returns (CreateChannelResponse);
 
 ### 5.2 GetChannel
 
-```protobuf
-rpc GetChannel(GetChannelRequest) returns (GetChannelResponse);
-```
-
 - The request must authenticate with `principal + token`, and `principal` must
   be greater than zero.
 - Read permission follows section 2.5.
@@ -593,10 +547,6 @@ rpc GetChannel(GetChannelRequest) returns (GetChannelResponse);
 - Denied read access returns `PERMISSION_DENIED`.
 
 ### 5.3 ListChannels
-
-```protobuf
-rpc ListChannels(ListChannelsRequest) returns (ListChannelsResponse);
-```
 
 - The request must authenticate with `principal + token`, and `principal` must
   be greater than zero.
@@ -608,10 +558,6 @@ rpc ListChannels(ListChannelsRequest) returns (ListChannelsResponse);
 - An invalid filter returns `INVALID_ARGUMENT`.
 
 ### 5.4 AddMember
-
-```protobuf
-rpc AddMember(AddMemberRequest) returns (AddMemberResponse);
-```
 
 - The request must authenticate with `principal + token`; both the operator and
   target principal must be greater than zero.
@@ -625,10 +571,6 @@ rpc AddMember(AddMemberRequest) returns (AddMemberResponse);
   [system protocol](SYSTEM_PROTOCOL.md) for the schema and section 2.8 for atomic commitment.
 
 ### 5.5 RemoveMember
-
-```protobuf
-rpc RemoveMember(RemoveMemberRequest) returns (RemoveMemberResponse);
-```
 
 - The request must authenticate with `principal + token`; both the operator and
   target principal must be greater than zero.
@@ -652,12 +594,6 @@ The principal/token fields of AddToken and DeleteToken identify the managed
 credential, not the admin caller. Deployments must protect the endpoint with
 network isolation or external authorization.
 
-```protobuf
-rpc AddToken(AddTokenRequest) returns (AddTokenResponse);
-rpc DeleteToken(DeleteTokenRequest) returns (DeleteTokenResponse);
-rpc ListMessages(ListMessagesRequest) returns (ListMessagesResponse);
-```
-
 ### 6.1 AddToken and DeleteToken
 
 - A credential is identified by its `(principal, token)` pair. The same token string
@@ -674,10 +610,6 @@ rpc ListMessages(ListMessagesRequest) returns (ListMessagesResponse);
 
 ### 6.2 ListMessages
 
-```protobuf
-rpc ListMessages(ListMessagesRequest) returns (ListMessagesResponse);
-```
-
 - Does not apply Channel ACL or recipient filtering.
 - from_seq is inclusive; 0 starts scanning at seq 0. The returned page follows
   this section's limit and per-page message byte budget rules.
@@ -687,7 +619,7 @@ rpc ListMessages(ListMessagesRequest) returns (ListMessagesResponse);
 - One message may exceed the soft page budget and is still subject to the gRPC
   transport limit. The cursor does not skip a message deferred by the budget.
 - next_seq is the suggested continuation point.
-- last_seq is the highest committed seq observed when the page starts.
+- `last_seq` is the highest committed message sequence number in the snapshot used for this page.
 - A cursor beyond the tail returns an empty page and the tail's next position.
   `next_seq > last_seq` means the page has reached its observed tail.
 - Each page is a consistent view. Concurrent appends may increase `last_seq` on later pages.

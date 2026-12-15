@@ -128,8 +128,12 @@ protocol.
 
 ## Publish Messages
 
-Call `get_uuid()` before each logical publish and pass the UUID explicitly when
-publishing. The caller handles retries.
+Call `get_uuid()` for each new message and pass the UUID when publishing.
+Reuse the same UUID when retrying that message.
+
+Each client reserves a batch of UUIDs and returns them one at a time from
+`get_uuid()`. When clients take turns, a later call can return a smaller UUID.
+Use `seq` to order messages. See the [UUID rules](API.md#24-message-uuids).
 
 The simplest publish lets the server assign the global `seq`:
 

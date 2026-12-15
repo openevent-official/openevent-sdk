@@ -271,17 +271,19 @@ def test_subscription_replays_history_receives_new_messages_and_keeps_its_client
 
 
 def test_filtered_fetch_and_subscription_and_unfiltered_admin_access(admin, client):
-    sender, reader = 1401, 1402
+    sender, reader, other_recipient = 1, 2, 3
     sender_token, reader_token = _token(admin, sender), _token(admin, reader)
+    members = [reader, other_recipient]
     selected = client.create_channel(
-        sender, sender_token, "selected", visibility=openevent_pb2.VISIBILITY_PRIVATE, members=[reader],
+        sender, sender_token, "selected", visibility=openevent_pb2.VISIBILITY_PRIVATE, members=members,
     ).channel.channel_id
-    other = client.create_channel(sender, sender_token, "other", members=[reader]).channel.channel_id
+    other = client.create_channel(sender, sender_token, "other", members=members).channel.channel_id
     stream = client.subscribe(reader, reader_token, from_seq=0, channels=[selected], only_my_recipient=True)
     try:
         stream.wait_started(5_000)
         first = client.publish_auto_seq(
-            sender, sender_token, selected, b"first", client.get_uuid(), recipients=[reader],
+            sender, sender_token, selected, b"first", client.get_uuid(),
+            recipients=[other_recipient, reader, other_recipient],
         ).seq
         other_seq = client.publish_auto_seq(
             sender, sender_token, other, b"other channel", client.get_uuid(), recipients=[reader],
@@ -300,6 +302,7 @@ def test_filtered_fetch_and_subscription_and_unfiltered_admin_access(admin, clie
     channel_page = client.fetch(reader, reader_token, first, 100, channels=[selected])
     all_channels = client.fetch(reader, reader_token, first, 100, channels=[])
     assert [m.seq for m in channel_page.messages] == [first, undirected, last]
+    assert list(channel_page.messages[0].recipients) == [other_recipient, reader]
     assert [m.seq for m in all_channels.messages] == [first, other_seq, undirected, last]
 
     cursor, received = 0, []
@@ -498,8 +501,7 @@ def test_silent_disconnect_ends_subscription(admin, server_addresses):
     with ExitStack() as cleanup:
         relay = _TcpRelay(public)
         cleanup.callback(relay.close)
-        # Keep an ordinary RPC deadline outside the 50-second disconnect window.
-        proxied = cleanup.enter_context(OpenEventClient(relay.target, timeout_ms=120_000))
+        proxied = cleanup.enter_context(OpenEventClient(relay.target))
         stream = proxied.subscribe(2501, token, from_seq=0)
         cleanup.callback(stream.cancel)
         first = _next_response(stream, "initialization message")

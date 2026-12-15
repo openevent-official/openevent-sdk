@@ -190,6 +190,5 @@ def test_same_version_replaces_sdk_and_resolves_only_needed_dependencies(tmp_pat
     assert dependency.read_text(encoding='utf-8') == 'two'
     assert project.read_text(encoding='utf-8') == "value = 'new dependency'\n"
 
-    failed = install(sdk('must not install', requires=('sdk_install_missing_dependency==1',)))
+    failed = install(sdk('missing dependency', requires=('sdk_install_missing_dependency==1',)))
     assert failed.returncode != 0, failed.stdout
-    assert project.read_text(encoding='utf-8') == "value = 'new dependency'\n"

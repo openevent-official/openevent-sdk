@@ -5,8 +5,8 @@
 > 版本: 0.13.0
 > 日期: 2026-10-28
 
-本文档描述业务协议 [`proto/openevent/sdk/proto/openevent.proto`](../proto/openevent/sdk/proto/openevent.proto) 和管理协议
-[`proto/openevent/sdk/proto/admin.proto`](../proto/openevent/sdk/proto/admin.proto) 的公开 API 行为。
+本文说明各接口的公开行为。RPC 声明和消息字段见[业务协议](../proto/openevent/sdk/proto/openevent.proto)和
+[管理协议](../proto/openevent/sdk/proto/admin.proto)。
 自行生成客户端时，以 SDK 的 `proto/` 目录为协议搜索根目录。在自己的协议里使用
 `openevent/sdk/proto/openevent.proto` 或 `openevent/sdk/proto/admin.proto` 作为导入路径。
 
@@ -33,8 +33,8 @@
 
 ### 1.2 数据历史与备份恢复
 
-消息 `seq`、UUID、频道 ID 和对象 ID 的单调递增与不复用保证，以及消息和对象的永久保留、
-ObjectKey 的永久有效性，都只在同一段数据历史内有效。复用完整数据目录正常重启或崩溃恢复，不改变这条历史。
+在同一段数据历史内，消息 `seq`、UUID、频道 ID 和对象 ID 各自按服务端分配顺序递增，已分配的值不再复用。
+消息和对象在这段历史内永久保留，ObjectKey 永久有效。复用完整数据目录正常重启或崩溃恢复，不改变这条历史。
 
 恢复旧备份会切换到备份中的数据历史。服务端从备份记录的状态和编号继续运行。
 原历史在备份之后的修改不在恢复后的历史中，相应的序号和 ID 值可能再次被分配。备份中恢复的消息、
@@ -65,8 +65,9 @@ ObjectKey 的永久有效性，都只在同一段数据历史内有效。复用�
 
 对象存储仅在写入、同步或清理对象文件时耗尽磁盘空间、配额或 inode 的情况下返回 `RESOURCE_EXHAUSTED`。
 
-致命存储故障使服务端停止接收新调用并以非零状态退出。触发故障的 RPC 尽力返回原始错误：存储损坏为
-`DATA_LOSS`，其他致命存储故障为 `UNAVAILABLE`；已经进入执行阶段的普通 RPC 可以完成，活动订阅会结束。
+致命存储故障使服务端停止接收新调用、结束活动订阅并以非零状态退出。触发故障的 RPC 尽力返回原始错误。
+存储损坏时返回 `DATA_LOSS`，其他致命存储故障返回 `UNAVAILABLE`。故障发生时已受理的普通 RPC
+可能完成，也可能返回错误。仍在等待执行的请求是否继续处理，由服务端实现决定。
 
 调用方按 gRPC 状态码处理错误。
 
@@ -91,6 +92,7 @@ ObjectKey 的永久有效性，都只在同一段数据历史内有效。复用�
 ### 2.4 消息 UUID
 
 - UUID 0 保留给全局初始化消息。
+- UUID 按服务端分配顺序递增，消息可以按不同的顺序提交。消息排序以 `seq` 为准。
 - 每个 Publish 和 PublishAutoSeq 请求都必须携带一个由 AllocateUuids 返回的非 0 UUID。
 - 频道系统消息与 `AllocateUuids` 共用同一个 UUID 分配器。服务端在提交频道变更时一并分配并使用系统消息的 UUID。系统消息不会使用已分给客户端的号码。
 - 频道变更未提交或没有实际改变状态时，不会分配或使用 UUID，也不会占用消息序号。同时发生的其他操作仍可分配号码。
@@ -127,6 +129,7 @@ ObjectKey 的永久有效性，都只在同一段数据历史内有效。复用�
 - Publish 和 PublishAutoSeq 最多接受 1024 个 `object_keys`。服务端不去重，并按请求顺序保存。
 - 每个引用都必须包含非 0 对象 ID 和非空 token。格式错误返回 `INVALID_ARGUMENT`；对象不存在、
   尚未提交或 token 不匹配返回 `NOT_FOUND`。
+- 所有引用通过格式检查后，若多个引用同时出错，按 [BatchGetObjectMetadata](#44-batchgetobjectmetadata) 的错误优先级返回。
 - 任一引用无效都会拒绝整条消息，`max_seq` 不推进。
 - Fetch、Subscribe 和管理端 ListMessages 返回完整 ObjectKey；任何有权读取消息的调用方都会取得
   消息里的每一份对象读取凭据。
@@ -174,10 +177,6 @@ ObjectKey 的永久有效性，都只在同一段数据历史内有效。复用�
 
 ### 3.1 GetStatus
 
-```protobuf
-rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
-```
-
 - 请求必须提供有效的 `principal` 和 `token`；`principal=0` 返回 `INVALID_ARGUMENT`，认证失败返回
   `UNAUTHENTICATED`。
 - 响应仅包含 `max_seq`：最大已提交消息 seq；只有全局初始化消息时为 0。
@@ -187,28 +186,16 @@ Publish 返回 `ABORTED`。
 
 ### 3.2 AllocateUuids
 
-```protobuf
-rpc AllocateUuids(AllocateUuidsRequest) returns (AllocateUuidsResponse);
-```
-
 请求只有一个字段 `count`，取值为 `1..1024`。服务端按升序返回 `count` 个连续的 UUID。领取号码无需认证，也不会创建消息。
 服务端在返回成功前保存下一个待分配的号码。已经分配的 UUID 即使用不上，也不会再次分配。
 只有消息提交后才能通过 `GetSeqByUuid` 查到它。频道系统消息也会取号，因此两次调用得到的号段之间可以有间隔。
 
 ### 3.3 GetSeqByUuid
 
-```protobuf
-rpc GetSeqByUuid(GetSeqByUuidRequest) returns (GetSeqByUuidResponse);
-```
-
 此查询只需要 `uuid`，无需提供 `principal` 或 `token`，也不会分配 UUID 或更改消息。查询 UUID 0 返回全局初始化消息的序号 0。
 其他 UUID 若已用于提交消息，就返回该消息的序号 `seq`。尚未分配或已分配但未使用的 UUID 均返回 `NOT_FOUND`。
 
 ### 3.4 Publish
-
-```protobuf
-rpc Publish(PublishRequest) returns (PublishResponse);
-```
 
 客户端指定预期的下一个序号 `seq`。服务端在以下条件都满足时提交消息：
 
@@ -235,18 +222,10 @@ UUID 的校验顺序、遇到重复 UUID 时的处理以及发布结果不确定
 
 ### 3.5 PublishAutoSeq
 
-```protobuf
-rpc PublishAutoSeq(PublishAutoSeqRequest) returns (PublishAutoSeqResponse);
-```
-
 成功条件与 Publish 相同，但 seq 由服务端分配。UUID 的校验顺序、遇到重复 UUID 时的处理以及发布结果不确定时的处理见 2.4 和 2.9 节。
 响应中的 seq 是已提交消息序号。
 
 ### 3.6 Fetch
-
-```protobuf
-rpc Fetch(FetchRequest) returns (FetchResponse);
-```
 
 请求规则：
 
@@ -275,11 +254,7 @@ rpc Fetch(FetchRequest) returns (FetchResponse);
 
 ### 3.7 Subscribe
 
-```protobuf
-rpc Subscribe(SubscribeRequest) returns (stream SubscribeResponse);
-```
-
-按全局 seq 顺序推送当前调用方可见的消息。
+服务端通过响应流按全局 `seq` 顺序推送调用方可见的消息。
 
 - `principal + token` 组合有效。
 - `Subscribe` 不与同时发生的其他 RPC 排在同一个读写顺序里。订阅每批读取一份一致的快照，其中包含本批开始前已经提交的变更。快照每 100 毫秒刷新一次，这些变更最晚在下次成功刷新后可见。
@@ -331,7 +306,7 @@ SDK 客户端每 30 秒发送一次 PING，10 秒内收不到确认就关闭连�
 如果需要明确知道启动时已有的消息何时处理完，可以先用 `Fetch` 分页读取历史，再用 `Subscribe` 继续订阅。
 
 1. 从 `from_seq=0` 开始 Fetch，设置 `channels=[]`、`only_my_recipient=false`。将第一页返回的
-   `last_seq` 记为本次历史读取的最后一个序号 `H`，即使该页为空也使用这个值。
+   `last_seq` 记为本次历史读取的最后一个序号 `H`。
 2. 从第一页起，每页只处理 `seq<=H` 的消息。`next_seq<=H` 时从 `next_seq` 继续 Fetch，短页或空页
    同样按此判断。后续页的 `last_seq` 可能增大，整个历史读取过程都使用最初的 `H`。
 3. 当 `next_seq>H` 时，启动时的历史已处理完。从 `from_seq=H+1` 建立 Subscribe，沿用相同的过滤条件，
@@ -346,10 +321,6 @@ SDK 客户端每 30 秒发送一次 PING，10 秒内收不到确认就关闭连�
 ObjectStorageService 运行在业务端口。对象写入使用普通 `principal + token` 认证；读取对象元数据和内容只需要对象读取凭据 ObjectKey。
 
 ### 4.1 WriteObject
-
-```protobuf
-rpc WriteObject(WriteObjectRequest) returns (WriteObjectResponse);
-```
 
 - `name` 和 `type` 必填，各自的 UTF-8 编码最多 255 字节。
 - `description` 可以为空，UTF-8 编码最多 4096 字节。
@@ -366,17 +337,9 @@ rpc WriteObject(WriteObjectRequest) returns (WriteObjectResponse);
 
 ### 4.2 GetObjectMetadata
 
-```protobuf
-rpc GetObjectMetadata(GetObjectMetadataRequest) returns (GetObjectMetadataResponse);
-```
-
 返回已提交对象的 `name`、`type`、`description` 和总 `nbytes`。
 
 ### 4.3 ReadObject
-
-```protobuf
-rpc ReadObject(ReadObjectRequest) returns (ReadObjectResponse);
-```
 
 `nbytes` 必须大于 0，读取范围规则如下：
 
@@ -394,10 +357,6 @@ rpc ReadObject(ReadObjectRequest) returns (ReadObjectResponse);
 若已提交对象的数据文件缺失、类型不是普通文件或大小与记录不符，ReadObject 返回 `DATA_LOSS`，并按 2.1 节退出。
 
 ### 4.4 BatchGetObjectMetadata
-
-```protobuf
-rpc BatchGetObjectMetadata(BatchGetObjectMetadataRequest) returns (BatchGetObjectMetadataResponse);
-```
 
 一次请求读取多个已提交对象的元数据，不读取对象内容。调用方只需要提供 `object_keys` 中的对象读取凭据，无需提供 `principal + token`。
 
@@ -419,10 +378,6 @@ AddMember 在新增成员后，若总数会超过此上限，则返回 `RESOURCE
 
 ### 5.1 CreateChannel
 
-```protobuf
-rpc CreateChannel(CreateChannelRequest) returns (CreateChannelResponse);
-```
-
 - 请求必须通过 `principal + token` 认证，且 `principal` 必须大于 0。
 - `name` 必填，UTF-8 编码最多 255 字节；`protocol` 可以为空，非空时最多 255 字节；
   `description` 可以为空，最多 4096 个 UTF-8 字节。
@@ -439,20 +394,12 @@ rpc CreateChannel(CreateChannelRequest) returns (CreateChannelResponse);
 
 ### 5.2 GetChannel
 
-```protobuf
-rpc GetChannel(GetChannelRequest) returns (GetChannelResponse);
-```
-
 - 请求必须通过 `principal + token` 认证，且 `principal` 必须大于 0。
 - 读取权限见 2.5。
 - 频道不存在返回 `NOT_FOUND`。
 - 无读取权限返回 `PERMISSION_DENIED`。
 
 ### 5.3 ListChannels
-
-```protobuf
-rpc ListChannels(ListChannelsRequest) returns (ListChannelsResponse);
-```
 
 - 请求必须通过 `principal + token` 认证，且 `principal` 必须大于 0。
 - 当前不支持分页。
@@ -464,10 +411,6 @@ rpc ListChannels(ListChannelsRequest) returns (ListChannelsResponse);
 
 ### 5.4 AddMember
 
-```protobuf
-rpc AddMember(AddMemberRequest) returns (AddMemberResponse);
-```
-
 - 请求必须通过 `principal + token` 认证，操作者和目标成员的身份编号都必须大于 0。
 - 操作者必须是频道创建者。
 - `channel_id=0` 返回 `PERMISSION_DENIED`。
@@ -478,10 +421,6 @@ rpc AddMember(AddMemberRequest) returns (AddMemberResponse);
   原子提交规则见 2.8 节。
 
 ### 5.5 RemoveMember
-
-```protobuf
-rpc RemoveMember(RemoveMemberRequest) returns (RemoveMemberResponse);
-```
 
 - 请求必须通过 `principal + token` 认证，操作者和目标成员的身份编号都必须大于 0。
 - 操作者必须是频道创建者。
@@ -500,12 +439,6 @@ AdminService 定义在 [`proto/openevent/sdk/proto/admin.proto`](../proto/openev
 业务认证凭据。AddToken 和 DeleteToken 的 principal/token 字段指定被管理的凭据，不用于认证管理调用者。
 部署时必须通过网络隔离或外部授权保护管理端口。
 
-```protobuf
-rpc AddToken(AddTokenRequest) returns (AddTokenResponse);
-rpc DeleteToken(DeleteTokenRequest) returns (DeleteTokenResponse);
-rpc ListMessages(ListMessagesRequest) returns (ListMessagesResponse);
-```
-
 ### 6.1 AddToken 和 DeleteToken
 
 - 每组凭据由身份编号和 token 组成。同一串 token 可以分别对不同的身份有效。
@@ -516,16 +449,12 @@ rpc ListMessages(ListMessagesRequest) returns (ListMessagesResponse);
 
 ### 6.2 ListMessages
 
-```protobuf
-rpc ListMessages(ListMessagesRequest) returns (ListMessagesResponse);
-```
-
 - 返回所有频道的消息，不按频道权限或接收方过滤。
 - 从 `from_seq` 指定的序号（含）开始读取。填 0 表示从序号 0 开始，每页受 `limit` 和消息总字节数限制。
 - limit 必填且范围为 `1..1000`。
 - 消息按 seq 升序返回；服务端可以因每页消息字节预算在达到 limit 前结束一页。
 - 单条消息超过每页的大小目标时会单独返回，仍须符合 gRPC 传输上限。本页放不下的消息会留到下一页。
 - next_seq 是下一页建议起点。
-- last_seq 是查询开始时的最大已提交消息序号。
+- `last_seq` 是本页所用快照中的最大已提交消息序号。
 - 起点超过尾部时返回空页和尾部下一位置；`next_seq > last_seq` 表示到达本页观察到的尾部。
 - 每页是一致视图，但并发追加可使后续页的 last_seq 增大。

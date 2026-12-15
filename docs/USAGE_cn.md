@@ -117,6 +117,9 @@ channel_id = created.channel.channel_id
 
 每条新消息先用 `get_uuid()` 领取一个 UUID，发布时传入。需要重试时，由调用方使用同一个 UUID 再次发布。
 
+每个客户端会预领一批 UUID，每次调用 `get_uuid()` 从中取一个。多个客户端交替取号时，后取到的 UUID 可能更小。
+消息排序以 `seq` 为准，详见 [UUID 规则](API_cn.md#24-消息-uuid)。
+
 最简单的方式是让服务端分配全局 `seq`：
 
 ```python
